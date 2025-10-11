@@ -1,0 +1,522 @@
+architecture, orchestration (Grok + Perplexity + your crawler + GPT‑4.1 OCR), scoring rubric (Misleading / Hoax / Disinformation / True / Unverified), prompts & JSON contracts, API & DB schemas, UI/UX, and ops & compliance.
+
+0) Goals & constraints (from our chat)
+
+Inputs: URL, plain text, or image (poster/screenshot).
+
+Discovery: combine Perplexity Search API (ranked leads, filters) + grok‑4‑fast‑reasoning (planning, query expansion, iterative refinement).
+
+Evidence: your fetcher does the final retrieval & archiving (no social links in citations).
+
+Verdicts: transparent, scored labels; explainable with quotes and dates; Bahasa Indonesia + English.
+
+UX: “one‑box” web app—paste link/text/upload image → get verdict + sources + archive buttons.
+
+1) High‑level architecture
+┌────────────┐   ┌──────────────────────┐   ┌─────────────────────┐
+│  Web App   │→→│  Ingest Service       │→→│  Orchestrator        │
+│(URL/Text/  │   │(normalize, detect    │   │(Grok plan +         │
+│ Image)     │   │ type, OCR if image)  │   │ Perplexity search)  │
+└────────────┘   └──────────────────────┘   └────────┬────────────┘
+                                                     │
+                                ┌────────────────────┴─────────────────────┐
+                                │ Retrieval Layer (your infra)             │
+                                │  • Search APIs (Perplexity)              │
+                                │  • Headless fetch (Playwright)           │
+                                │  • Parser (Trafilatura)                  │
+                                │  • Archive (Wayback SavePageNow)         │
+                                └──────────────┬───────────────────────────┘
+                                               │
+                         ┌─────────────────────┴────────────────────┐
+                         │ Evidence Engine                          │
+                         │  • Hybrid rank (BM25 + vectors)          │
+                         │  • NLI stance (entail/contra/unknown)    │
+                         └──────────────┬───────────────────────────┘
+                                        │
+                      ┌─────────────────┴────────────────┐
+                      │ Verdict & Judge (Grok-only)      │
+                      │  • Draft from *your* evidence    │
+                      │  • Judge faithfulness/coverage   │
+                      └──────────────┬───────────────────┘
+                                     │
+                     ┌───────────────┴──────────────┐
+                     │ Publish + Editor Console     │
+                     │  • Label + score + quotes    │
+                     │  • Archive links + hashes    │
+                     │  • Audit trail               │
+                     └──────────────────────────────┘
+
+
+Why these choices
+
+Perplexity Search API gives ranked web results, multi‑query in one call, domain filters, regional bias, and content extraction control (via max_tokens_per_page). Perfect for broad → focused lead discovery. 
+Perplexity Docs
++3
+Perplexity Docs
++3
+Perplexity Docs
++3
+
+Grok Live Search exists, but we’ll keep it for planning and light discovery only, and (if used) restrict to sources: ["web","news"] (no X). It also returns citations and can be date‑bounded; you can tune search_parameters including allowed sources and date ranges. 
+xAI Docs
++1
+
+Your fetcher does the final fetch, respecting robots.txt (RFC 9309), parsing with Trafilatura, executing dynamic pages with Playwright, and archiving with the Wayback API (or a wrapper like savepagenow). This guarantees chain‑of‑custody (hash + snapshot). 
+palewire
++4
+RFC Editor
++4
+trafilatura.readthedocs.io
++4
+
+OCR: Use OpenAI’s vision capability (GPT‑4.1 family) to extract text + layout from poster/screenshot inputs; treat it as context only and still cite public pages. 
+OpenAI Platform
++1
+
+Note: Avoid dependence on Bing Search APIs; Microsoft ended broad access on Aug 11, 2025. Keep Perplexity + Google Programmable Search (if you add it) + your crawler as the backbone. 
+WIRED
++1
+
+2) End‑to‑end orchestration (URL / Text / Image)
+A) URL path
+
+Fetch (Playwright) → hash → archive snapshot (Wayback).
+
+Parse (Trafilatura) → extract text, title, publish date.
+
+Claim parser (Grok‑4‑Fast) → break into sub‑claims (who/what/where/when).
+
+B) Text path
+
+Normalize (language, entities, time).
+
+Sub‑claims via Grok‑4‑Fast.
+
+C) Image path (poster/screenshot)
+
+OCR (GPT‑4.1 vision) → text blocks + detected sources/logos/handles. 
+OpenAI Platform
+
+Try to resolve the underlying public page(s) hinted by the image.
+
+Proceed as text path. (Screenshots are not final evidence.)
+
+Discovery loop (shared)
+
+Step 1 (Plan): Grok‑4‑Fast emits JSON: subclaims[], queries[], allowlist_domains[].
+
+Step 2 (Fan‑out): Perplexity multi‑query: first broad (country="ID"), then allowlisted (Tier‑0/1). Tune max_tokens_per_page (512 for triage; 1500–2048 for deep). 
+Perplexity Docs
+
+Step 3 (Refine): Feed Perplexity hits (titles+domains+dates) back to Grok‑4‑Fast to propose gap‑filling queries (e.g., “need official statistic”); one more Perplexity pass if coverage is low. 
+Perplexity Docs
+
+Retrieval → Stance → Verdict
+
+Fetch shortlisted URLs yourself; archive; extract. 
+Internet Archive
+
+Rank passages (BM25 + vectors).
+
+NLI stance per sub‑claim: entail/contradict/unknown.
+
+Draft (Grok) from your evidence set (Grok not allowed to browse at drafting time).
+
+Judge (Grok) checks faithfulness, date alignment, source quality, and coverage.
+
+3) Labels & scoring (editor‑friendly, machine‑computable)
+
+We’ll compute a 0–100 Fact Integrity Score (FIS) plus a categorical label:
+
+Label	Decision rule
+True	≥ 2 independent sources, incl. ≥ 1 Tier‑0/1 (official/primary), all sub‑claims entailed, dates aligned.
+Misleading	Core claim true but context omitted/stat out‑of‑date OR ≥1 critical sub‑claim partly contradicted; or cherry‑picked framing.
+Hoax	Fabricated content (fabricated quote/document, doctored image) OR no credible source supports any core sub‑claim and ≥2 credible sources contradict.
+Disinformation	Meets Hoax and shows intent indicators (coordination/repetition from the same origin, deceptive provenance) or strategic falsehood (e.g., election/health) + pattern across claims.
+Unverified	Insufficient independent evidence; or sources are paywalled/opaque; or time window unclear.
+
+FIS components (weights in parentheses; tune with editors):
+
+Evidence coverage (30): # independent domains; presence of Tier‑0/1.
+
+Stance consistency (25): ratio of entail vs contradict among top‑k passages.
+
+Temporal fit (15): source publish dates vs claim timeframe.
+
+Provenance (15): snapshot present + SHA‑256; no social citations.
+
+Source quality (15): transparency, primary data, editorial standards.
+
+Source tiers (you can edit per country):
+
+T0: Government/regulators/stat offices (e.g., bps.go.id, ojk.go.id, kemkes.go.id, bi.go.id).
+
+T1: Official organizations & primary data (WHO/UN/IMF/World Bank, corporate filings).
+
+T2: Reputable press/wires (Reuters, AP, BBC, etc.).
+
+T3: Scholarly (journals, preprints).
+
+Use Perplexity’s domain filter to force T0/T1 for high‑stakes claims. 
+Perplexity Docs
+
+Optional local signal: consult MAFINDO/TurnBackHoax & ASE for precedents (feature, not ground truth). 
+TurnBackHoax
++1
+
+4) “No social in citations” policy
+
+Do not cite X/Twitter, Facebook, TikTok, Instagram.
+
+Grok Live Search defaults to Web+X; explicitly set sources to ["web","news"]. 
+xAI Docs
+
+In UI, allow users to paste social links—but you’ll convert them into search leads, then cite the underlying official pages.
+
+5) Developer contracts (prompts & JSON)
+5.1 Research (Grok‑4‑Fast)
+
+System prompt (summary):
+
+You are a research planner for a fact‑check system. Decompose the claim into atomic sub‑claims (who/what/where/when). Generate diverse search queries (ID + EN). Propose an allowlist of credible domains (Tier‑0/1/2/3). Never recommend social media as evidence. Output JSON only.
+
+Output schema
+
+{
+  "subclaims": [{"id":"SC1","text":"...","who":"...","when":"...","where":"..."}],
+  "queries": ["...", "..."],
+  "allowlist_domains": ["bps.go.id","kemkes.go.id","who.int","reuters.com"]
+}
+
+5.2 Discovery (Perplexity Search API)
+
+Multi‑query call with query: [ ... ], max_results, max_tokens_per_page.
+
+Focused pass with search_domain_filter: allowlist_domains[:20].
+
+Optionally add recency filters (search_after_date_filter, etc.). 
+Perplexity Docs
++1
+
+5.3 Draft (Grok) — closed‑book
+
+System prompt (summary):
+
+Write a verdict using only the provided evidence passages. Include verbatim quotes and publish dates. Disallow social URLs. Output JSON that conforms to the schema.
+
+Output schema
+
+{
+  "label": "True|Misleading|Hoax|Disinformation|Unverified",
+  "confidence": 0.0,
+  "rationale": "Short, non-speculative explanation based on citations.",
+  "citations": [
+    {
+      "url": "https://...",
+      "archived_url": "https://web.archive.org/...",
+      "publisher": "Ministry of Health",
+      "published_at": "YYYY-MM-DD",
+      "quote": "verbatim sentence ...",
+      "hash_sha256": "..."
+    }
+  ]
+}
+
+5.4 Judge (Grok)
+{
+  "faithful": true,
+  "coverage_score": 0.82,
+  "problems": [
+    "Missing Tier-0/1 source",
+    "Publish date predates the claim"
+  ]
+}
+
+6) API design (FastAPI skeleton)
+Endpoints
+
+POST /ingest — { url? , text? , image_base64? } → ingest_id
+
+POST /factcheck — { ingest_id } → verdict JSON + FIS
+
+GET /claim/{id} — public page data (verdict, citations, archive links)
+
+POST /appeal — accept user corrections (links, documents)
+
+Orchestrator (pseudo‑Python)
+def run_factcheck(input_obj):
+    text, meta = normalize_input(input_obj)  # OCR if image (GPT-4.1 vision)
+    plan = grok_plan(text)                   # subclaims, queries, allowlist
+
+    # Perplexity: broad + allowlisted
+    hits1 = pplx.search.create(query=plan["queries"], country="ID",
+                               max_results=5, max_tokens_per_page=512).results
+    hits2 = pplx.search.create(query=plan["queries"], country="ID",
+                               search_domain_filter=plan["allowlist_domains"][:20],
+                               max_results=10, max_tokens_per_page=2048).results
+
+    leads = dedup_and_filter(hits1 + hits2, block_social=True)
+
+    pages = [fetch_and_archive(u) for u in shortlist(leads)]  # Playwright + Wayback
+    passages = extract_and_rank(pages, plan["subclaims"])      # Trafilatura + BM25+vec
+    evidence = nli_stance(passages, plan["subclaims"])         # entail/contra/unk
+
+    draft = grok_draft(text, evidence)                         # closed-book
+    judge = grok_judge(draft, evidence, policy=policy_rules)
+
+    if not judge["faithful"] or judge["coverage_score"] < 0.75:
+        evidence = deepen_search(...)
+        draft = grok_draft_strict(text, evidence)
+        judge = grok_judge(draft, evidence, policy=policy_rules)
+
+    fis, label = score(draft, evidence)                        # rules above
+    return publish(draft, evidence, fis=fis, label=label, ocr=meta.get("ocr"))
+
+
+Key libraries: Perplexity SDK; Playwright (headless); Trafilatura (extraction). 
+Perplexity Docs
++2
+Playwright
++2
+
+7) Data model (Postgres)
+CREATE TABLE claims (
+  id UUID PRIMARY KEY,
+  input_type TEXT CHECK (input_type IN ('url','text','image')),
+  raw_input TEXT,                 -- URL or text; images stored in object storage
+  ocr_text TEXT,                  -- from GPT-4.1 (if any)
+  language TEXT,                  -- 'id'/'en'/...
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE snapshots (
+  id UUID PRIMARY KEY,
+  claim_id UUID REFERENCES claims(id),
+  url TEXT NOT NULL,
+  archived_url TEXT,              -- Wayback
+  sha256 TEXT NOT NULL,
+  fetched_at TIMESTAMPTZ NOT NULL,
+  publisher TEXT,
+  published_at DATE
+);
+
+CREATE TABLE evidence (
+  id UUID PRIMARY KEY,
+  claim_id UUID REFERENCES claims(id),
+  snapshot_id UUID REFERENCES snapshots(id),
+  subclaim_id TEXT,
+  passage TEXT,
+  stance TEXT CHECK (stance IN ('entail','contradict','unknown')),
+  score REAL
+);
+
+CREATE TABLE verdicts (
+  claim_id UUID PRIMARY KEY REFERENCES claims(id),
+  label TEXT CHECK (label IN ('True','Misleading','Hoax','Disinformation','Unverified')),
+  fis REAL,                       -- 0..100
+  confidence REAL,
+  rationale TEXT,
+  decided_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE citations (
+  id UUID PRIMARY KEY,
+  claim_id UUID REFERENCES claims(id),
+  snapshot_id UUID REFERENCES snapshots(id),
+  quote TEXT,
+  order_index INT
+);
+
+8) Web UI (simple, trustworthy, multilingual)
+
+Submit page
+
+A single box: paste URL / Text / Upload image.
+
+Checkbox: “Exclude social media as evidence” (on by default).
+
+Language toggle: ID | EN.
+
+Results page (public, shareable)
+
+Big label + score (e.g., Misleading — 62/100).
+
+Why (2–3 sentences).
+
+Evidence cards (each shows publisher, publish date, verbatim quote, link + “View archive”).
+
+Timeline: claim date vs sources’ dates.
+
+“How we decided” (expandable): coverage, tiers, stance chart.
+
+Appeal button.
+
+(For SEO/interoperability you can still embed schema.org/ClaimReview—even though Google has stopped showing ClaimReview rich results, others may still use it and it keeps your data consistent.) 
+Search Engine Land
+
+9) Compliance, provenance & safety
+
+Robots.txt: Do not fetch pages disallowed by a site’s robots policy; log user‑agent, timing, and decisions. 
+RFC Editor
+
+Archiving: Snapshot every cited page (Wayback APIs) and keep SHA‑256 of the HTML you used. 
+Internet Archive
++1
+
+Search providers: Prefer Perplexity + (optionally) Google Programmable Search for scoped verticals; keep Brave Search API as an additional source if you need broader web grounding. 
+Google for Developers
++1
+
+Grok Live Search: If you turn it on, set search_parameters: { mode: "on", sources: ["web","news"] } to avoid X; restrict date range with from_date/to_date; leave final citations to your snapshots. 
+xAI Docs
+
+PII/defamation guard: Add red‑flag routes to human review for minors, medical advice, ongoing court cases, or named private individuals.
+
+10) Evaluation & QA
+
+Run periodic tests on FEVER to quantify stance and evidence accuracy; track editor accept rate and appeal reversal rate. 
+arXiv
+
+A/B your planning model (grok‑4‑fast) prompts and Perplexity parameters (max_tokens_per_page, domain filters, recency).
+
+Add local gold sets (Indonesian politics/health/economy) from MAFINDO/TurnBackHoax precedents to measure regression. 
+TurnBackHoax
+
+11) Concrete code you can adapt
+11.1 Perplexity Search wrapper (Python)
+from perplexity import Perplexity
+
+def pplx_discover(queries, allowlist=None, country="ID",
+                  max_results=8, depth=1024):
+    client = Perplexity()
+    resp = client.search.create(
+        query=queries if isinstance(queries, list) else [queries],
+        country=country,
+        search_domain_filter=allowlist or [],
+        max_results=max_results,
+        max_tokens_per_page=depth
+    )
+    # resp.results is a flat list for single-query; list-of-lists for multi-query
+    results = []
+    if isinstance(queries, list):
+        for block in resp.results:
+            results.extend(block)
+    else:
+        results = resp.results
+    # Keep only non-social; return (title,url,date,snippet)
+    SOCIAL = ("twitter.com", "x.com", "t.co", "facebook.com", "instagram.com", "tiktok.com")
+    dedup, out = set(), []
+    for r in results:
+        u = r.url
+        if any(s in u for s in SOCIAL): continue
+        if u in dedup: continue
+        dedup.add(u)
+        out.append(dict(title=r.title, url=u, date=getattr(r, "date", None), snippet=r.snippet))
+    return out
+
+
+(Perplexity supports multi‑query + domain filtering + content extraction size as shown in their docs.) 
+Perplexity Docs
+
+11.2 Grok Live Search (optional discovery pass only; no X)
+{
+  "model": "grok-4-fast-reasoning",
+  "messages": [{"role":"user","content":"Plan sub-claims and sources for: <CLAIM>"}],
+  "search_parameters": {
+    "mode": "on",
+    "sources": ["web","news"],
+    "from_date": "2023-01-01",
+    "to_date": "2025-10-11",
+    "return_citations": true
+  }
+}
+
+
+xAI Docs
+
+11.3 Fetch → parse → archive (sketch)
+from playwright.sync_api import sync_playwright
+import trafilatura, hashlib, requests
+
+def fetch_and_archive(url):
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(user_agent="JatevoFactBot/1.0")
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        html = page.content(); browser.close()
+    h = hashlib.sha256(html.encode()).hexdigest()
+    # Archive (Wayback)
+    arch = requests.get("https://web.archive.org/save/{}".format(url), timeout=20)
+    archived_url = arch.headers.get("Content-Location")
+    text = trafilatura.extract(html) or ""
+    return {"url": url, "archived_url": f"https://web.archive.org{archived_url}" if archived_url else None,
+            "sha256": h, "text": text}
+
+
+(Playwright for dynamic pages; Trafilatura to extract main text; Wayback snapshot.) 
+Playwright
++2
+trafilatura.readthedocs.io
++2
+
+12) “Normies” UX details
+
+Upload / Paste / Type in one widget.
+
+Progress: “Parsing → Researching sources → Verifying evidence → Drafting verdict”.
+
+Result shows plain‑language summary first (“Why we say Misleading”), then sources with quotes.
+
+Shareable link to a clean public page.
+
+Accessibility: large type, plain language; Bahasa first, English toggle.
+
+13) What to build first (two sprints)
+
+Sprint 1: Ingest; OCR; Grok planner; Perplexity discovery; fetch+archive; simple verdict with Unverified/Misleading/True.
+
+Sprint 2: NLI stance; full scoring; editor console; public page; Hoax/Disinformation detection (pattern & intent signals).
+
+14) Notes on distribution
+
+Embedding ClaimReview is still fine for interoperability, but Google no longer renders ClaimReview rich results (mid‑2025). Don’t rely on it for traffic; do it for structure and potential use by other engines/tools. 
+Search Engine Land
+
+References (key capabilities we rely on)
+
+Perplexity Search API: multi‑query, domain filter, region, extraction size, pricing & controls. 
+Perplexity Docs
++4
+Perplexity Docs
++4
+Perplexity Docs
++4
+
+xAI Grok Live Search & function calling: enable/limit sources, return citations, date bounds; structured outputs. 
+xAI Docs
++3
+xAI Docs
++3
+xAI Docs
++3
+
+OCR / Vision (OpenAI): process screenshots/posters. 
+OpenAI Platform
+
+Robots.txt standard: follow RFC 9309. 
+RFC Editor
+
+Archiving: Wayback API + savepagenow. 
+Internet Archive
++1
+
+Search providers: Google Programmable Search (optional scoped engines), Brave Search API (general web grounding). 
+Google for Developers
++1
+
+Evaluation: FEVER dataset. 
+arXiv
+
+Indonesia context: TurnBackHoax/MAFINDO & ASE. 
+TurnBackHoax
++1
