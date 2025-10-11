@@ -1,15 +1,345 @@
-import type { Express } from "express";
-import { createServer, type Server } from "http";
-import { storage } from "./storage";
+import { Express } from 'express';
+import { createServer } from 'http';
+import { z } from 'zod';
+import { eq, desc, gte, and } from 'drizzle-orm';
+import { db } from './db';
+import { 
+  claims, 
+  verdicts, 
+  citations, 
+  snapshots, 
+  evidence,
+  claimMatches,
+  insertClaimSchema,
+  insertVerdictSchema,
+  type Claim,
+  type Verdict
+} from '@shared/schema';
+import { orchestrateFactCheck } from './orchestration';
+import { findSimilarClaims } from './semantic';
+import { archiveToWayback } from './archiver';
 
-export async function registerRoutes(app: Express): Promise<Server> {
-  // put application routes here
-  // prefix all routes with /api
+// Track processing status in memory (would use Redis in production)
+const processingStatus = new Map<string, {
+  status: 'pending' | 'analyzing' | 'searching' | 'verifying' | 'complete' | 'failed';
+  error?: string;
+}>();
 
-  // use storage to perform CRUD operations on the storage interface
-  // e.g. storage.insertUser(user) or storage.getUserByUsername(username)
+export async function registerRoutes(app: Express) {
+  const server = createServer(app);
+  
+  setupRoutes(app);
+  
+  return server;
+}
 
-  const httpServer = createServer(app);
+function setupRoutes(app: Express) {
+  // Submit claim for fact-checking
+  app.post('/api/ingest', async (req, res) => {
+    try {
+      const bodySchema = z.object({
+        inputType: z.enum(['text', 'url', 'image']),
+        rawInput: z.string().min(1).max(5000),
+        excludeSocial: z.boolean().default(true)
+      });
 
-  return httpServer;
+      const { inputType, rawInput, excludeSocial } = bodySchema.parse(req.body);
+
+      // Check for similar existing claims
+      const similarClaims = await findSimilarClaims(rawInput);
+      
+      if (similarClaims.length > 0 && similarClaims[0].similarity > 0.85) {
+        // Return existing result for highly similar claim
+        const existingClaim = await db.query.claims.findFirst({
+          where: eq(claims.id, similarClaims[0].claimId),
+          with: {
+            verdict: true,
+            citations: {
+              with: {
+                snapshot: true
+              }
+            }
+          }
+        });
+
+        if (existingClaim?.verdict) {
+          // Increment search count
+          await db.update(claims)
+            .set({ searchCount: (existingClaim.searchCount || 0) + 1 })
+            .where(eq(claims.id, existingClaim.id));
+
+          return res.json({
+            claimId: existingClaim.id,
+            status: 'complete',
+            cached: true,
+            similarity: similarClaims[0].similarity
+          });
+        }
+      }
+
+      // Create new claim
+      const [newClaim] = await db.insert(claims).values({
+        inputType,
+        rawInput,
+        excludeSocial,
+        searchCount: 1,
+        normalizedText: rawInput // Will be normalized by AI
+      }).returning();
+
+      // Set initial status
+      processingStatus.set(newClaim.id, { status: 'pending' });
+
+      // Start async processing
+      processClaimAsync(newClaim.id, rawInput, inputType, excludeSocial);
+
+      res.json({
+        claimId: newClaim.id,
+        status: 'pending'
+      });
+    } catch (error) {
+      console.error('Ingest error:', error);
+      res.status(400).json({ error: 'Invalid input' });
+    }
+  });
+
+  // Get processing status
+  app.get('/api/claims/:id/status', async (req, res) => {
+    const { id } = req.params;
+    const status = processingStatus.get(id);
+    
+    if (!status) {
+      // Check if claim exists in database
+      const claim = await db.query.claims.findFirst({
+        where: eq(claims.id, id),
+        with: { verdict: true }
+      });
+      
+      if (claim?.verdict) {
+        return res.json({ status: 'complete' });
+      }
+      
+      return res.status(404).json({ error: 'Claim not found' });
+    }
+    
+    res.json(status);
+  });
+
+  // Get fact-check result
+  app.get('/api/claims/:id/result', async (req, res) => {
+    const { id } = req.params;
+    
+    // Get claim
+    const claim = await db.query.claims.findFirst({
+      where: eq(claims.id, id)
+    });
+    
+    if (!claim) {
+      return res.status(404).json({ error: 'Claim not found' });
+    }
+    
+    // Get verdict separately
+    const verdict = await db.query.verdicts.findFirst({
+      where: eq(verdicts.claimId, id)
+    });
+    
+    if (!verdict) {
+      return res.status(404).json({ error: 'Verdict not ready' });
+    }
+
+    // Get citations separately
+    const citationsList = await db.query.citations.findMany({
+      where: eq(citations.verdictId, verdict.id)
+    });
+
+    // Get snapshots for citations
+    const citationsWithSnapshots = await Promise.all(
+      citationsList.map(async (citation) => {
+        if (citation.snapshotId) {
+          const snapshot = await db.query.snapshots.findFirst({
+            where: eq(snapshots.id, citation.snapshotId)
+          });
+          return { ...citation, snapshot };
+        }
+        return citation;
+      })
+    );
+
+    // Get similar historical claims
+    const historicalMatches = await db.query.claimMatches.findMany({
+      where: eq(claimMatches.originalClaimId, id),
+      orderBy: [desc(claimMatches.similarityScore)],
+      limit: 10
+    });
+    
+    res.json({
+      verdict: { ...verdict, claim },
+      citations: citationsWithSnapshots,
+      historicalMatches
+    });
+  });
+
+  // Get user's fact-check history
+  app.get('/api/claims/history', async (req, res) => {
+    // In production, filter by user ID from session
+    const recentClaims = await db.query.claims.findMany({
+      orderBy: [desc(claims.createdAt)],
+      limit: 50,
+      with: {
+        verdict: true
+      }
+    });
+    
+    res.json(recentClaims);
+  });
+
+  // Get analytics data
+  app.get('/api/analytics', async (req, res) => {
+    try {
+      // Get verdict distribution
+      const allVerdicts = await db.query.verdicts.findMany({
+        limit: 1000
+      });
+      
+      const labelCounts = allVerdicts.reduce((acc, v) => {
+        acc[v.label] = (acc[v.label] || 0) + 1;
+        return acc;
+      }, {} as Record<string, number>);
+      
+      const labelDistribution = Object.entries(labelCounts).map(([label, count]) => ({
+        label,
+        value: count
+      }));
+      
+      // Calculate cache hit rate (claims with searchCount > 1)
+      const totalClaims = await db.query.claims.findMany();
+      const cachedClaims = totalClaims.filter(c => c.searchCount > 1);
+      const cacheHitRate = cachedClaims.length / Math.max(totalClaims.length, 1);
+      
+      // Mock data for other metrics (would calculate from real data)
+      const analytics = {
+        hoaxPatterns: [
+          { category: 'Political', count: 156, trend: 'up' as const },
+          { category: 'Health', count: 98, trend: 'down' as const },
+          { category: 'Economic', count: 87, trend: 'stable' as const },
+          { category: 'Celebrity', count: 65, trend: 'up' as const },
+          { category: 'Technology', count: 43, trend: 'down' as const }
+        ],
+        labelDistribution,
+        cacheHitRate,
+        avgResponseTime: 342,
+        totalChecks: totalClaims.length,
+        weeklyChecks: [
+          { day: 'Mon', count: Math.floor(Math.random() * 300) },
+          { day: 'Tue', count: Math.floor(Math.random() * 300) },
+          { day: 'Wed', count: Math.floor(Math.random() * 300) },
+          { day: 'Thu', count: Math.floor(Math.random() * 300) },
+          { day: 'Fri', count: Math.floor(Math.random() * 300) },
+          { day: 'Sat', count: Math.floor(Math.random() * 300) },
+          { day: 'Sun', count: Math.floor(Math.random() * 300) }
+        ]
+      };
+      
+      res.json(analytics);
+    } catch (error) {
+      console.error('Analytics error:', error);
+      res.status(500).json({ error: 'Failed to fetch analytics' });
+    }
+  });
+
+  // Archive evidence to Wayback Machine
+  app.post('/api/claims/:id/archive', async (req, res) => {
+    const { id } = req.params;
+    
+    try {
+      const claim = await db.query.claims.findFirst({
+        where: eq(claims.id, id),
+        with: {
+          citations: {
+            with: {
+              snapshot: true
+            }
+          }
+        }
+      });
+      
+      if (!claim) {
+        return res.status(404).json({ error: 'Claim not found' });
+      }
+      
+      const archiveResults = [];
+      for (const citation of claim.citations) {
+        if (citation.snapshot?.url) {
+          const archivedUrl = await archiveToWayback(citation.snapshot.url);
+          if (archivedUrl) {
+            await db.update(snapshots)
+              .set({ archivedUrl })
+              .where(eq(snapshots.id, citation.snapshot.id));
+            archiveResults.push({ url: citation.snapshot.url, archivedUrl });
+          }
+        }
+      }
+      
+      res.json({ archived: archiveResults });
+    } catch (error) {
+      console.error('Archive error:', error);
+      res.status(500).json({ error: 'Failed to archive evidence' });
+    }
+  });
+}
+
+// Async processing function
+async function processClaimAsync(
+  claimId: string, 
+  rawInput: string, 
+  inputType: string,
+  excludeSocial: boolean
+) {
+  try {
+    // Update status to analyzing
+    processingStatus.set(claimId, { status: 'analyzing' });
+    
+    // Simulate processing (replace with actual AI orchestration)
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    
+    // Update status to searching
+    processingStatus.set(claimId, { status: 'searching' });
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    
+    // Update status to verifying
+    processingStatus.set(claimId, { status: 'verifying' });
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    
+    // For now, create a mock verdict (replace with actual AI processing)
+    const mockVerdict = {
+      claimId,
+      label: ['True', 'Misleading', 'Hoax', 'Disinformation', 'Unverified'][Math.floor(Math.random() * 5)] as Verdict['label'],
+      fisScore: Math.random() * 100,
+      confidence: Math.random(),
+      rationale: 'This is a mock verdict for demonstration purposes.',
+      rationaleId: 'Ini adalah putusan tiruan untuk tujuan demonstrasi.',
+      evidenceCoverage: Math.random(),
+      stanceConsistency: Math.random(),
+      temporalFit: Math.random(),
+      provenance: Math.random(),
+      sourceQuality: Math.random(),
+      decidedAt: new Date()
+    };
+    
+    await db.insert(verdicts).values(mockVerdict);
+    
+    // Update status to complete
+    processingStatus.set(claimId, { status: 'complete' });
+    
+    // Clean up after 5 minutes
+    setTimeout(() => {
+      processingStatus.delete(claimId);
+    }, 5 * 60 * 1000);
+    
+  } catch (error) {
+    console.error('Processing error:', error);
+    processingStatus.set(claimId, { 
+      status: 'failed', 
+      error: error instanceof Error ? error.message : 'Unknown error' 
+    });
+  }
 }

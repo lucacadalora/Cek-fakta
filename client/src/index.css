@@ -236,6 +236,15 @@
  * need to be distinguished from eachother visually.
  */
 @layer utilities {
+  /* Custom animations */
+  @keyframes progress {
+    from { width: 0%; }
+    to { width: 100%; }
+  }
+  
+  .animate-progress {
+    animation: progress 2s ease-in-out infinite;
+  }
 
   /* Hide ugly search cancel button in Chrome until we can style it properly */
   input[type="search"]::-webkit-search-cancel-button {
