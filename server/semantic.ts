@@ -9,11 +9,11 @@ export async function findSimilarClaims(inputText: string): Promise<Array<{
   // For now, return empty array - will implement actual semantic search later
   // This would use embeddings and cosine similarity in production
   
-  // Mock implementation for demonstration
-  const recentClaims = await db.query.claims.findMany({
-    orderBy: [desc(claims.createdAt)],
-    limit: 100
-  });
+  // Mock implementation for demonstration - using simple select to avoid relation issues
+  const recentClaims = await db.select()
+    .from(claims)
+    .orderBy(desc(claims.createdAt))
+    .limit(100);
   
   const similarities = recentClaims
     .map(claim => ({
