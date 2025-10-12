@@ -51,29 +51,27 @@ function setupRoutes(app: Express) {
       if (similarClaims.length > 0 && similarClaims[0].similarity > 0.85) {
         // Return existing result for highly similar claim
         const existingClaim = await db.query.claims.findFirst({
-          where: eq(claims.id, similarClaims[0].claimId),
-          with: {
-            verdict: true,
-            citations: {
-              with: {
-                snapshot: true
-              }
-            }
-          }
+          where: eq(claims.id, similarClaims[0].claimId)
         });
 
-        if (existingClaim?.verdict) {
-          // Increment search count
-          await db.update(claims)
-            .set({ searchCount: (existingClaim.searchCount || 0) + 1 })
-            .where(eq(claims.id, existingClaim.id));
-
-          return res.json({
-            claimId: existingClaim.id,
-            status: 'complete',
-            cached: true,
-            similarity: similarClaims[0].similarity
+        if (existingClaim) {
+          const existingVerdict = await db.query.verdicts.findFirst({
+            where: eq(verdicts.claimId, existingClaim.id)
           });
+
+          if (existingVerdict) {
+            // Increment search count
+            await db.update(claims)
+              .set({ searchCount: (existingClaim.searchCount || 0) + 1 })
+              .where(eq(claims.id, existingClaim.id));
+
+            return res.json({
+              claimId: existingClaim.id,
+              status: 'complete',
+              cached: true,
+              similarity: similarClaims[0].similarity
+            });
+          }
         }
       }
 
@@ -110,12 +108,17 @@ function setupRoutes(app: Express) {
     if (!status) {
       // Check if claim exists in database
       const claim = await db.query.claims.findFirst({
-        where: eq(claims.id, id),
-        with: { verdict: true }
+        where: eq(claims.id, id)
       });
       
-      if (claim?.verdict) {
-        return res.json({ status: 'complete' });
+      if (claim) {
+        const verdict = await db.query.verdicts.findFirst({
+          where: eq(verdicts.claimId, id)
+        });
+        
+        if (verdict) {
+          return res.json({ status: 'complete' });
+        }
       }
       
       return res.status(404).json({ error: 'Claim not found' });
@@ -183,13 +186,20 @@ function setupRoutes(app: Express) {
     // In production, filter by user ID from session
     const recentClaims = await db.query.claims.findMany({
       orderBy: [desc(claims.createdAt)],
-      limit: 50,
-      with: {
-        verdict: true
-      }
+      limit: 50
     });
     
-    res.json(recentClaims);
+    // Get verdicts for each claim
+    const claimsWithVerdicts = await Promise.all(
+      recentClaims.map(async (claim) => {
+        const verdict = await db.query.verdicts.findFirst({
+          where: eq(verdicts.claimId, claim.id)
+        });
+        return { ...claim, verdict };
+      })
+    );
+    
+    res.json(claimsWithVerdicts);
   });
 
   // Get analytics data
@@ -212,7 +222,7 @@ function setupRoutes(app: Express) {
       
       // Calculate cache hit rate (claims with searchCount > 1)
       const totalClaims = await db.query.claims.findMany();
-      const cachedClaims = totalClaims.filter(c => c.searchCount > 1);
+      const cachedClaims = totalClaims.filter(c => (c.searchCount || 0) > 1);
       const cacheHitRate = cachedClaims.length / Math.max(totalClaims.length, 1);
       
       // Mock data for other metrics (would calculate from real data)
@@ -252,29 +262,42 @@ function setupRoutes(app: Express) {
     
     try {
       const claim = await db.query.claims.findFirst({
-        where: eq(claims.id, id),
-        with: {
-          citations: {
-            with: {
-              snapshot: true
-            }
-          }
-        }
+        where: eq(claims.id, id)
       });
       
       if (!claim) {
         return res.status(404).json({ error: 'Claim not found' });
       }
       
+      // Get verdict for this claim
+      const verdict = await db.query.verdicts.findFirst({
+        where: eq(verdicts.claimId, id)
+      });
+      
+      if (!verdict) {
+        return res.status(404).json({ error: 'No verdict found for claim' });
+      }
+      
+      // Get citations for verdict
+      const citationsList = await db.query.citations.findMany({
+        where: eq(citations.verdictId, verdict.id)
+      });
+      
       const archiveResults = [];
-      for (const citation of claim.citations) {
-        if (citation.snapshot?.url) {
-          const archivedUrl = await archiveToWayback(citation.snapshot.url);
-          if (archivedUrl) {
-            await db.update(snapshots)
-              .set({ archivedUrl })
-              .where(eq(snapshots.id, citation.snapshot.id));
-            archiveResults.push({ url: citation.snapshot.url, archivedUrl });
+      for (const citation of citationsList) {
+        if (citation.snapshotId) {
+          const snapshot = await db.query.snapshots.findFirst({
+            where: eq(snapshots.id, citation.snapshotId)
+          });
+          
+          if (snapshot?.url) {
+            const archivedUrl = await archiveToWayback(snapshot.url);
+            if (archivedUrl) {
+              await db.update(snapshots)
+                .set({ archivedUrl })
+                .where(eq(snapshots.id, snapshot.id));
+              archiveResults.push({ url: snapshot.url, archivedUrl });
+            }
           }
         }
       }

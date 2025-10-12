@@ -186,15 +186,13 @@ export const searchAnalytics = pgTable("search_analytics", {
 }));
 
 // Define relations
-export const claimsRelations = relations(claims, ({ many, one }) => ({
+export const claimsRelations = relations(claims, ({ many }) => ({
   subclaims: many(subclaims),
   searchQueries: many(searchQueries),
   allowedDomains: many(allowedDomains),
   snapshots: many(snapshots),
   evidence: many(evidence),
   verdicts: many(verdicts),
-  originalMatches: many(claimMatches, { relationName: "originalClaim" }),
-  matchedTo: many(claimMatches, { relationName: "matchedClaim" }),
   appeals: many(appeals)
 }));
 
