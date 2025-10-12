@@ -305,8 +305,29 @@ async function detectStance(
     if (stance === 'contradict') return 'contradict';
     return 'unknown';
     
-  } catch (error) {
-    console.error('[Stance] Detection error:', error);
+  } catch (error: any) {
+    // Handle Azure OpenAI content filter errors gracefully
+    const errorCode = error?.code || error?.response?.data?.error?.code;
+    const requestId = error?.requestID || error?.response?.headers?.['x-request-id'];
+    const status = error?.response?.status ?? error?.status;
+    const responseData = error?.response?.data;
+    
+    if (errorCode === 'content_filter') {
+      console.warn(`[Stance] Content filtered by Azure OpenAI policy - marking as unknown${requestId ? ` (request: ${requestId})` : ''}`);
+      return 'unknown';
+    }
+    
+    // Log other 4xx errors with full context for diagnostics
+    if (status >= 400 && status < 500) {
+      console.error(`[Stance] Client error ${status}:`, {
+        message: error?.message,
+        data: responseData,
+        requestId
+      });
+    } else {
+      console.error('[Stance] Detection error:', error?.message || error);
+    }
+    
     return 'unknown';
   }
 }
