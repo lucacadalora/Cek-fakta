@@ -223,15 +223,11 @@ async function searchWithPerplexity(
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model: 'llama-3.1-sonar-small-128k-online',
+        model: 'sonar-reasoning',
         messages: [
           {
-            role: 'system',
-            content: 'You are a research assistant finding factual evidence. Provide direct quotes and cite sources.'
-          },
-          {
             role: 'user',
-            content: `Find factual information about: ${query}\n\nProvide specific evidence with quotes and sources.`
+            content: `Find factual evidence about: ${query}\n\nProvide specific quotes and cite reliable sources.`
           }
         ],
         temperature: 0.2,
