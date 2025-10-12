@@ -321,37 +321,63 @@ async function processClaimAsync(
     // Update status to analyzing
     processingStatus.set(claimId, { status: 'analyzing' });
     
-    // Simulate processing (replace with actual AI orchestration)
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    // Update claim status in database
+    await db.update(claims)
+      .set({ processingStatus: 'analyzing' })
+      .where(eq(claims.id, claimId));
     
     // Update status to searching
     processingStatus.set(claimId, { status: 'searching' });
-    await new Promise(resolve => setTimeout(resolve, 3000));
+    await db.update(claims)
+      .set({ processingStatus: 'searching' })
+      .where(eq(claims.id, claimId));
+    
+    // Run AI orchestration
+    const result = await orchestrateFactCheck(claimId, rawInput, inputType, excludeSocial);
     
     // Update status to verifying
     processingStatus.set(claimId, { status: 'verifying' });
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    await db.update(claims)
+      .set({ processingStatus: 'verifying' })
+      .where(eq(claims.id, claimId));
     
-    // For now, create a mock verdict (replace with actual AI processing)
-    const mockVerdict = {
+    // Store verdict
+    const [storedVerdict] = await db.insert(verdicts).values({
       claimId,
-      label: ['True', 'Misleading', 'Hoax', 'Disinformation', 'Unverified'][Math.floor(Math.random() * 5)] as Verdict['label'],
-      fisScore: Math.random() * 100,
-      confidence: Math.random(),
-      rationale: 'This is a mock verdict for demonstration purposes.',
-      rationaleId: 'Ini adalah putusan tiruan untuk tujuan demonstrasi.',
-      evidenceCoverage: Math.random(),
-      stanceConsistency: Math.random(),
-      temporalFit: Math.random(),
-      provenance: Math.random(),
-      sourceQuality: Math.random(),
+      label: result.verdict.label,
+      fisScore: result.verdict.fisScore,
+      confidence: result.verdict.confidence,
+      rationale: result.verdict.rationale,
+      rationaleId: result.verdict.rationaleId,
+      evidenceCoverage: result.verdict.evidenceCoverage,
+      stanceConsistency: result.verdict.stanceConsistency,
+      temporalFit: result.verdict.temporalFit,
+      provenance: result.verdict.provenance,
+      sourceQuality: result.verdict.sourceQuality,
       decidedAt: new Date()
-    };
+    }).returning();
     
-    await db.insert(verdicts).values(mockVerdict);
+    // Store citations
+    if (result.citationIds.length > 0) {
+      await db.insert(citations).values(
+        result.citationIds.map((snapshotId, index) => ({
+          verdictId: storedVerdict.id,
+          snapshotId,
+          quote: `Evidence citation ${index + 1}`,
+          orderIndex: index
+        }))
+      );
+    }
+    
+    // Update claim status to complete
+    await db.update(claims)
+      .set({ processingStatus: 'complete' })
+      .where(eq(claims.id, claimId));
     
     // Update status to complete
     processingStatus.set(claimId, { status: 'complete' });
+    
+    console.log(`[Processing] Completed fact-check for claim ${claimId}: ${result.verdict.label}`);
     
     // Clean up after 5 minutes
     setTimeout(() => {
@@ -360,6 +386,12 @@ async function processClaimAsync(
     
   } catch (error) {
     console.error('Processing error:', error);
+    
+    // Update database status
+    await db.update(claims)
+      .set({ processingStatus: 'failed' })
+      .where(eq(claims.id, claimId));
+    
     processingStatus.set(claimId, { 
       status: 'failed', 
       error: error instanceof Error ? error.message : 'Unknown error' 

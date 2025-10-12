@@ -67,7 +67,7 @@ export const claimMatches = pgTable("claim_matches", {
   scoreIdx: index("match_score_idx").on(table.similarityScore)
 }));
 
-// Search queries planned by Grok
+// Search queries planned by GPT-4
 export const searchQueries = pgTable("search_queries", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   claimId: varchar("claim_id").notNull().references(() => claims.id, { onDelete: "cascade" }),
