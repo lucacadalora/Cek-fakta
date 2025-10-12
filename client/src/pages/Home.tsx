@@ -37,9 +37,9 @@ export default function Home() {
   const [showEvidence, setShowEvidence] = useState(false);
 
   // Submit claim mutation
-  const submitClaim = useMutation({
+  const submitClaim = useMutation<ProcessingResponse, Error, ClaimSubmission>({
     mutationFn: async (submission: ClaimSubmission) => {
-      const response = await apiRequest('POST', '/api/ingest', {
+      const response = await apiRequest<ProcessingResponse>('POST', '/api/ingest', {
         inputType: submission.type,
         rawInput: submission.value,
         excludeSocial: submission.excludeSocial
@@ -53,11 +53,11 @@ export default function Home() {
   });
 
   // Poll for processing status
-  const { data: processingStatus } = useQuery({
+  const { data: processingStatus } = useQuery<ProcessingResponse>({
     queryKey: ['/api/claims', claimId, 'status'],
     enabled: !!claimId && !submitClaim.isError,
     refetchInterval: (query) => {
-      const status = query.state.data?.status;
+      const status = (query.state.data as ProcessingResponse | undefined)?.status;
       return status === 'complete' || status === 'failed' ? false : 2000;
     }
   });
@@ -69,7 +69,10 @@ export default function Home() {
   });
 
   // Map processing status to steps
-  const getProcessingSteps = () => {
+  const getProcessingSteps = (): Array<{
+    key: 'analyzing' | 'searching' | 'verifying' | 'complete';
+    status: 'pending' | 'active' | 'complete';
+  }> => {
     const statusMap: Record<string, number> = {
       'pending': 0,
       'analyzing': 1,
@@ -81,11 +84,11 @@ export default function Home() {
     const currentStep = statusMap[processingStatus?.status || 'pending'] || 0;
 
     return [
-      { key: 'analyzing' as const, status: currentStep > 1 ? 'complete' : currentStep === 1 ? 'active' : 'pending' },
-      { key: 'searching' as const, status: currentStep > 2 ? 'complete' : currentStep === 2 ? 'active' : 'pending' },
-      { key: 'verifying' as const, status: currentStep > 3 ? 'complete' : currentStep === 3 ? 'active' : 'pending' },
-      { key: 'complete' as const, status: currentStep === 4 ? 'complete' : 'pending' }
-    ] as const;
+      { key: 'analyzing', status: (currentStep > 1 ? 'complete' : currentStep === 1 ? 'active' : 'pending') as 'pending' | 'active' | 'complete' },
+      { key: 'searching', status: (currentStep > 2 ? 'complete' : currentStep === 2 ? 'active' : 'pending') as 'pending' | 'active' | 'complete' },
+      { key: 'verifying', status: (currentStep > 3 ? 'complete' : currentStep === 3 ? 'active' : 'pending') as 'pending' | 'active' | 'complete' },
+      { key: 'complete', status: (currentStep === 4 ? 'complete' : 'pending') as 'pending' | 'active' | 'complete' }
+    ];
   };
 
   const hasHistoricalMatch = factCheckResult?.historicalMatches && factCheckResult.historicalMatches.length > 0;
