@@ -37,16 +37,50 @@ function setupRoutes(app: Express) {
   // Submit claim for fact-checking
   app.post('/api/ingest', async (req, res) => {
     try {
-      const bodySchema = z.object({
-        inputType: z.enum(['text', 'url', 'image']),
-        rawInput: z.string().min(1).max(5000),
-        excludeSocial: z.boolean().default(true)
-      });
+      // Discriminated union: different validation for text/url vs image
+      const bodySchema = z.discriminatedUnion('inputType', [
+        // Text and URL inputs: keep 5000 char limit
+        z.object({
+          inputType: z.enum(['text', 'url']),
+          rawInput: z.string().min(1).max(5000),
+          excludeSocial: z.boolean().default(true)
+        }),
+        // Image inputs: validate base64 format and ~7MB size limit
+        z.object({
+          inputType: z.literal('image'),
+          rawInput: z.string()
+            .min(1)
+            .refine(
+              (val) => val.startsWith('data:image/'),
+              { message: 'Image must be base64 data URI starting with data:image/' }
+            )
+            .refine(
+              (val) => {
+                // Calculate approximate binary size from base64
+                // Base64 adds ~33% overhead, so 7MB binary ≈ 9.3MB base64
+                const base64Data = val.split(',')[1] || val;
+                const binarySize = (base64Data.length * 3) / 4;
+                return binarySize <= 7 * 1024 * 1024; // 7MB limit
+              },
+              { message: 'Image size must not exceed 7MB' }
+            ),
+          excludeSocial: z.boolean().default(true)
+        })
+      ]);
 
-      const { inputType, rawInput, excludeSocial } = bodySchema.parse(req.body);
+      // Use safeParse to get detailed validation errors
+      const parsed = bodySchema.safeParse(req.body);
+      
+      if (!parsed.success) {
+        // Return the first validation error message to help users
+        const errorMessage = parsed.error.errors[0]?.message || 'Invalid input';
+        return res.status(400).json({ error: errorMessage });
+      }
+      
+      const { inputType, rawInput, excludeSocial } = parsed.data;
 
-      // Check for similar existing claims
-      const similarClaims = await findSimilarClaims(rawInput);
+      // Check for similar existing claims (skip for images to avoid processing bulky base64)
+      const similarClaims = inputType === 'image' ? [] : await findSimilarClaims(rawInput);
       
       if (similarClaims.length > 0 && similarClaims[0].similarity > 0.85) {
         // Return existing result for highly similar claim
@@ -318,13 +352,43 @@ async function processClaimAsync(
   excludeSocial: boolean
 ) {
   try {
-    // Update status to analyzing
-    processingStatus.set(claimId, { status: 'analyzing' });
+    let claimText = rawInput;
     
-    // Update claim status in database
-    await db.update(claims)
-      .set({ processingStatus: 'analyzing' })
-      .where(eq(claims.id, claimId));
+    // If input is an image, extract text using GPT-4 Vision first
+    if (inputType === 'image') {
+      // Update status to analyzing (OCR phase)
+      processingStatus.set(claimId, { status: 'analyzing' });
+      await db.update(claims)
+        .set({ processingStatus: 'analyzing' })
+        .where(eq(claims.id, claimId));
+      
+      // Import extractTextFromImage from orchestration
+      const { extractTextFromImage } = await import('./orchestration');
+      
+      // Extract text from image
+      const extractedText = await extractTextFromImage(rawInput);
+      
+      if (!extractedText || extractedText.length < 10) {
+        throw new Error('Insufficient text extracted from image');
+      }
+      
+      // Store OCR result and use it as the claim text
+      await db.update(claims)
+        .set({ 
+          ocrText: extractedText,
+          normalizedText: extractedText
+        })
+        .where(eq(claims.id, claimId));
+      
+      claimText = extractedText;
+      console.log(`[Processing] Extracted ${extractedText.length} chars from image for claim ${claimId}`);
+    } else {
+      // Update status to analyzing
+      processingStatus.set(claimId, { status: 'analyzing' });
+      await db.update(claims)
+        .set({ processingStatus: 'analyzing' })
+        .where(eq(claims.id, claimId));
+    }
     
     // Update status to searching
     processingStatus.set(claimId, { status: 'searching' });
@@ -332,8 +396,8 @@ async function processClaimAsync(
       .set({ processingStatus: 'searching' })
       .where(eq(claims.id, claimId));
     
-    // Run AI orchestration
-    const result = await orchestrateFactCheck(claimId, rawInput, inputType, excludeSocial);
+    // Run AI orchestration with extracted text (or original text for text/url inputs)
+    const result = await orchestrateFactCheck(claimId, claimText, inputType, excludeSocial);
     
     // Update status to verifying
     processingStatus.set(claimId, { status: 'verifying' });

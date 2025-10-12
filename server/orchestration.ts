@@ -72,6 +72,69 @@ const SOCIAL_MEDIA_DOMAINS = [
   'reddit.com', 'redd.it'
 ];
 
+// Extract text from image using GPT-4 Vision
+export async function extractTextFromImage(base64Image: string): Promise<string> {
+  try {
+    console.log('[Vision] Extracting text from image using GPT-4 Vision...');
+    
+    const response = await openai.chat.completions.create({
+      model: 'gpt-4o', // gpt-4o has vision capabilities
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Extract ALL text visible in this image. This could be a screenshot of social media post, news article, or claim. Return ONLY the extracted text, nothing else. If there are multiple text elements, include them all. If the image contains a claim or statement to be fact-checked, extract it completely.'
+            },
+            {
+              type: 'image_url',
+              image_url: {
+                url: base64Image,
+                detail: 'high' // High detail for better OCR accuracy
+              }
+            }
+          ]
+        }
+      ],
+      max_tokens: 1000,
+      temperature: 0.1
+    });
+
+    const extractedText = response.choices[0]?.message?.content?.trim() || '';
+    
+    if (!extractedText) {
+      throw new Error('No text extracted from image');
+    }
+    
+    console.log(`[Vision] Successfully extracted ${extractedText.length} characters from image`);
+    return extractedText;
+    
+  } catch (error: any) {
+    // Handle specific OpenAI errors
+    const errorCode = error?.code || error?.response?.data?.error?.code;
+    const status = error?.response?.status ?? error?.status;
+    const requestId = error?.requestID || error?.response?.headers?.['x-request-id'];
+    
+    if (errorCode === 'content_filter') {
+      console.warn(`[Vision] Content filtered by Azure OpenAI policy${requestId ? ` (request: ${requestId})` : ''}`);
+      throw new Error('Image content was filtered by content policy');
+    }
+    
+    if (status >= 400 && status < 500) {
+      console.error(`[Vision] Client error ${status}:`, {
+        message: error?.message,
+        data: error?.response?.data,
+        requestId
+      });
+      throw new Error(`Vision API error: ${error?.message || 'Unknown client error'}`);
+    }
+    
+    console.error('[Vision] Extraction error:', error?.message || error);
+    throw new Error(`Failed to extract text from image: ${error?.message || 'Unknown error'}`);
+  }
+}
+
 export async function orchestrateFactCheck(
   claimId: string,
   claimText: string,
